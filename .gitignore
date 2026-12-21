@@ -37,3 +37,8 @@ build/
 
 ### Mac OS ###
 .DS_Store
+
+# AI agent configuration
+.agents/
+.codex/
+.impeccable/
