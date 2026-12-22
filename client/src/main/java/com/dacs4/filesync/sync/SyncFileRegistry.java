@@ -47,6 +47,8 @@ public final class SyncFileRegistry {
         return ++baselineGeneration;
     }
 
+    public synchronized long baselineGeneration() { return baselineGeneration; }
+
     public synchronized Optional<String> acknowledgedBaseline(String path, long generation) {
         validate(path);
         Baseline baseline = baselines.get(path);

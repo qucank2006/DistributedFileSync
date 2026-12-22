@@ -47,6 +47,8 @@ public final class FilesController {
     private final FilteredList<FileMetadata> filtered = new FilteredList<>(serverFiles);
     private ConnectionService connection;
     private FileService transfers;
+    private com.dacs4.filesync.sync.SyncTransferManager syncTransfers;
+    private java.nio.file.Path syncRoot;
     private boolean active;
     private boolean refreshPending;
     private final PauseTransition notificationRefresh = new PauseTransition(Duration.millis(350));
@@ -98,7 +100,7 @@ public final class FilesController {
 
     void bindConnection(ConnectionService service) {
         connection = service;
-        transfers = new FileService(service);
+        transfers = new FileService(service, syncRoot, syncTransfers);
         var status = service.statusProperty();
         var unavailable = Bindings.createBooleanBinding(
             () -> status.get().state() != ConnectionState.CONNECTED, status).or(transfers.busyProperty());
@@ -137,6 +139,11 @@ public final class FilesController {
                 transferStatus.setText("");
             }
         });
+    }
+
+    void bindSyncPublication(com.dacs4.filesync.sync.SyncTransferManager manager, java.nio.file.Path root) {
+        syncTransfers = manager;
+        syncRoot = root;
     }
 
     ObservableList<FileMetadata> serverFiles() {

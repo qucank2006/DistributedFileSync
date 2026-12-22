@@ -60,6 +60,7 @@ public final class SyncTransferManager implements AutoCloseable {
     private volatile Session session;
     private InetSocketAddress serverEndpoint;
     private final Map<String, FileChangeEvent.Type> localIntents = new LinkedHashMap<>();
+    private final Set<String> uiPublishedPaths = new HashSet<>();
     private boolean intentOverflow;
     private Session reconciliationQueued;
     private boolean reconciliationRunning;
@@ -123,6 +124,17 @@ public final class SyncTransferManager implements AutoCloseable {
         }
         try {
             String path = FileTransferCodec.relativePath(event.relativePath());
+            if (uiPublishedPaths.contains(path)) {
+                return;
+            }
+            var baseline = registry.acknowledgedBaseline(path, session == null ? -1 : session.baselineGeneration());
+            if (baseline.isPresent() && event.type() != FileChangeEvent.Type.DELETE) {
+                try {
+                    if (baseline.get().equals(SyncFileRegistry.read(root.resolve(event.relativePath()).normalize(), () -> false).sha256())) {
+                        return;
+                    }
+                } catch (IOException ignored) { }
+            }
             if (event.type() == FileChangeEvent.Type.DELETE
                     || (event.type() == FileChangeEvent.Type.CREATE && !registry.hasBaselineRecord(path)
                         && !localIntents.containsKey(path))) {
@@ -144,6 +156,33 @@ public final class SyncTransferManager implements AutoCloseable {
             LOG.log(System.Logger.Level.DEBUG, "Skipping unsupported sync path");
         }
     }
+
+    public synchronized boolean isLocallyTracked(Path relativePath) {
+        try { return registry.hasBaselineRecord(FileTransferCodec.relativePath(relativePath)); }
+        catch (ProtocolException exception) { return false; }
+    }
+
+    /** Runs a UI upload publication under the same path gate used by watcher events. */
+    public synchronized void publishUiUpload(Path relativePath, String sha256, IoPublication publication) throws IOException {
+        String path = FileTransferCodec.relativePath(relativePath);
+        uiPublishedPaths.add(path);
+        Job queued = session == null ? null : new Job(session, path, false, false);
+        if (queued != null) {
+            pending.remove(queued);
+            followUpModifications.remove(queued);
+        }
+        try {
+            publication.run();
+            String confirmedHash = SyncFileRegistry.read(root.resolve(relativePath).normalize(), () -> false).sha256();
+            registry.recordConfirmedBaseline(path, confirmedHash, registry.baselineGeneration());
+            localIntents.remove(path);
+        } finally {
+            uiPublishedPaths.remove(path);
+        }
+    }
+
+    @FunctionalInterface
+    public interface IoPublication { void run() throws IOException; }
 
     public synchronized void requestReconciliation(TcpClient client) {
         Session current = session;
@@ -676,6 +715,10 @@ public final class SyncTransferManager implements AutoCloseable {
         String path = job.path();
         Path source = location.resolve(path, false);
         var fingerprint = SyncFileRegistry.read(source, cancelled);
+        var confirmed = registry.acknowledgedBaseline(path, job.session().baselineGeneration());
+        if (confirmed.isPresent() && confirmed.get().equals(fingerprint.sha256())) {
+            return false;
+        }
         if (registry.contains(path, fingerprint)) {
             return false;
         }

@@ -80,6 +80,7 @@ public final class ShellController {
     }
 
     public void bindAutomaticSync(SyncTransferManager manager) {
+        filesController.bindSyncPublication(manager, manager.localRoot());
         conflictsController.bind(manager.conflicts(), manager.localRoot());
         dashboardController.bindConflicts(manager.conflicts());
         connection.setSyncTransfers(manager);

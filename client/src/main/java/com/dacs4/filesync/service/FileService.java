@@ -23,13 +23,22 @@ import java.util.function.BooleanSupplier;
 public final class FileService {
     private static final System.Logger RESTORE_LOG = System.getLogger("com.dacs4.filesync.log.Restore");
     private final ConnectionService connection;
+    private final Path syncRoot;
+    private final com.dacs4.filesync.sync.SyncTransferManager syncTransfers;
     private final ReadOnlyBooleanWrapper busy = new ReadOnlyBooleanWrapper();
     private final ReadOnlyBooleanWrapper cancellable = new ReadOnlyBooleanWrapper();
     private final ReadOnlyDoubleWrapper progress = new ReadOnlyDoubleWrapper(-1);
     private AtomicBoolean cancellation;
 
     public FileService(ConnectionService connection) {
+        this(connection, null, null);
+    }
+
+    public FileService(ConnectionService connection, Path syncRoot,
+                       com.dacs4.filesync.sync.SyncTransferManager syncTransfers) {
         this.connection = connection;
+        this.syncRoot = syncRoot == null ? null : syncRoot.toAbsolutePath().normalize();
+        this.syncTransfers = syncTransfers;
     }
 
     public ReadOnlyBooleanProperty busyProperty() { return busy.getReadOnlyProperty(); }
@@ -104,8 +113,41 @@ public final class FileService {
     public void upload(Path path, Runnable success, Consumer<Throwable> failure) {
         start(true, (client, cancelled, report) -> {
             client.upload(path, cancelled::get, report);
+            if (syncRoot != null) {
+                publishUploadedCopy(path, client);
+            }
             return null;
         }, ignored -> success.run(), failure);
+    }
+
+    private void publishUploadedCopy(Path source, FileTransferClient client) throws IOException {
+        Path input = source.toAbsolutePath().normalize();
+        if (input.startsWith(syncRoot)) return;
+        var root = new com.dacs4.filesync.shared.protocol.FileTransferCodec.SafeRoot(syncRoot);
+        String name = input.getFileName().toString();
+        Path target = root.resolve(name, true);
+        Path parent = target.getParent();
+        if (parent == null) throw new IOException("Invalid sync destination");
+        java.nio.file.Files.createDirectories(parent);
+        target = root.resolve(name, true);
+        Path destination = target;
+        if (syncTransfers != null) {
+            syncTransfers.publishUiUpload(syncRoot.relativize(destination), "",
+                () -> copyNew(input, destination));
+        } else {
+            copyNew(input, destination);
+        }
+    }
+
+    private static void copyNew(Path source, Path destination) throws IOException {
+        Path parent = destination.getParent();
+        Path staging = java.nio.file.Files.createTempFile(parent, ".upload-", ".part");
+        try {
+            java.nio.file.Files.copy(source, staging, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            java.nio.file.Files.createLink(destination, staging);
+        } finally {
+            java.nio.file.Files.deleteIfExists(staging);
+        }
     }
 
     public void download(FileMetadata file, Consumer<Path> success, Consumer<Throwable> failure) {
