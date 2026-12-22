@@ -144,6 +144,9 @@ public final class FilesController {
     void bindSyncPublication(com.dacs4.filesync.sync.SyncTransferManager manager, java.nio.file.Path root) {
         syncTransfers = manager;
         syncRoot = root;
+        if (transfers != null) {
+            transfers.bindSyncPublication(root, manager);
+        }
     }
 
     ObservableList<FileMetadata> serverFiles() {
@@ -300,6 +303,8 @@ public final class FilesController {
         showTransferStatus(switch (error) {
             case FileTransferClient.Cancelled ignored -> "Đã hủy truyền tệp.";
             case FileTransferClient.Failure failure -> failure.getMessage();
+            case FileService.SyncDestinationExistsException ignored ->
+                "Tệp cùng tên đã có trong thư mục đồng bộ. Không ghi đè tệp hiện có.";
             case FileAlreadyExistsException ignored -> "Tệp cùng tên đã có trong thư mục tải xuống.";
             case SocketTimeoutException ignored -> "Máy chủ không phản hồi đúng hạn.";
             case ProtocolException ignored -> "Phản hồi truyền tệp không hợp lệ.";

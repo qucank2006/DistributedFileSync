@@ -953,7 +953,7 @@ class ReconciliationTest {
 
     private static boolean javaFxStarted;
 
-    private static synchronized void startJavaFx() throws Exception {
+    static synchronized void startJavaFx() throws Exception {
         if (!javaFxStarted) {
             var started = new CountDownLatch(1);
             Platform.startup(() -> {

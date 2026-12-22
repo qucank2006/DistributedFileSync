@@ -39,7 +39,10 @@ public final class FileTransferService implements AutoCloseable {
     private final boolean versionHistory;
     private final Consumer<FileChangeNotification> restoreCommitted;
     private final Consumer<FileChangeNotification> modifyCommitted;
+    private final Consumer<FileChangeNotification> conflictResolvedCommitted;
+    private final ResolvedConflictStore resolvedConflicts;
     private final UUID origin;
+    private ConflictResolveRequest resolvingConflict;
     private byte[] expectedBase;
     private UUID transfer;
     private long lastActivity;
@@ -89,6 +92,16 @@ public final class FileTransferService implements AutoCloseable {
                                UUID origin, BiConsumer<Path, String> uploadCommitted,
                                Consumer<FileChangeNotification> modifyCommitted, boolean reconciliation,
                                boolean versionHistory, Consumer<FileChangeNotification> restoreCommitted) {
+        this(storage, nested, conditionalModify, origin, uploadCommitted, modifyCommitted, reconciliation,
+            versionHistory, restoreCommitted, null, null);
+    }
+
+    public FileTransferService(FileStorageService storage, boolean nested, boolean conditionalModify,
+                               UUID origin, BiConsumer<Path, String> uploadCommitted,
+                               Consumer<FileChangeNotification> modifyCommitted, boolean reconciliation,
+                               boolean versionHistory, Consumer<FileChangeNotification> restoreCommitted,
+                               ResolvedConflictStore resolvedConflicts,
+                               Consumer<FileChangeNotification> conflictResolvedCommitted) {
         this.storage = storage;
         this.nested = nested;
         this.conditionalModify = conditionalModify;
@@ -99,6 +112,8 @@ public final class FileTransferService implements AutoCloseable {
         this.reconciliation = reconciliation;
         this.versionHistory = versionHistory;
         this.restoreCommitted = restoreCommitted;
+        this.resolvedConflicts = resolvedConflicts;
+        this.conflictResolvedCommitted = conflictResolvedCommitted;
     }
 
     private boolean validTarget(String path) {
@@ -118,6 +133,7 @@ public final class FileTransferService implements AutoCloseable {
                 case FILE_LIST_REQUEST -> list(packet);
                 case VERSION_LIST_REQUEST -> listVersions(packet);
                 case RESTORE_REQUEST -> restore(packet);
+                case CONFLICT_RESOLVE_REQUEST -> beginConflictResolve(packet);
                 default -> throw new ProtocolException("Unexpected client transfer message");
             };
         } catch (ProtocolException exception) {
@@ -125,6 +141,7 @@ public final class FileTransferService implements AutoCloseable {
         } catch (EOFException | java.nio.charset.CharacterCodingException exception) {
             throw new ProtocolException("Malformed transfer payload", exception);
         } catch (IOException exception) {
+            boolean activeConflictResolve = resolvingConflict != null && packet.transferId().equals(transfer);
             String transferPath = packet.transferId().equals(transfer) ? (target != null ? target : downloadLogPath) : null;
             String failedPath = transferPath == null ? "" : ": " + transferPath;
             if (packet.transferId().equals(transfer)) {
@@ -134,9 +151,11 @@ public final class FileTransferService implements AutoCloseable {
                 case FILE_LIST_REQUEST -> FILE_LIST_RESPONSE;
                 case VERSION_LIST_REQUEST -> VERSION_LIST_RESPONSE;
                 case RESTORE_REQUEST -> RESTORE_RESPONSE;
+                case CONFLICT_RESOLVE_REQUEST -> CONFLICT_RESOLVE_RESPONSE;
                 case DOWNLOAD_REQUEST, DOWNLOAD_RESULT -> DOWNLOAD_RESULT;
-                case FILE_CHUNK -> packet.data().length == 0 ? DOWNLOAD_RESULT : UPLOAD_RESULT;
-                default -> UPLOAD_RESULT;
+                case FILE_CHUNK -> packet.data().length == 0 ? DOWNLOAD_RESULT
+                    : activeConflictResolve ? CONFLICT_RESOLVE_RESPONSE : UPLOAD_RESULT;
+                default -> activeConflictResolve ? CONFLICT_RESOLVE_RESPONSE : UPLOAD_RESULT;
             };
             if (reconciliation && exception instanceof FileAlreadyExistsException && responseType == UPLOAD_RESULT) {
                 LOG.log(System.Logger.Level.DEBUG, "Upload rejected because destination exists" + failedPath, exception);
@@ -147,6 +166,7 @@ public final class FileTransferService implements AutoCloseable {
                     case UPLOAD_RESULT -> "Upload";
                     case DOWNLOAD_RESULT -> "Download";
                     case VERSION_LIST_RESPONSE -> "Version history";
+                    case CONFLICT_RESOLVE_RESPONSE -> "Conflict resolution";
                     default -> "File listing";
                 };
                 boolean recoverable = exception instanceof TransferFailure || exception instanceof NoSuchFileException
@@ -292,6 +312,9 @@ public final class FileTransferService implements AutoCloseable {
         if (upload == null || (hash.length != 0 && hash.length != HASH_BYTES)) {
             throw new ProtocolException("Invalid upload end");
         }
+        if (resolvingConflict != null) {
+            return endConflictResolve(packet, hash);
+        }
         if (hash.length != 0) {
             if (remaining != 0 || !MessageDigest.isEqual(hash, digest.digest())) {
                 throw new TransferFailure("Dung lượng hoặc mã SHA-256 của tệp tải lên không khớp.");
@@ -317,6 +340,103 @@ public final class FileTransferService implements AutoCloseable {
         }
         close();
         return reply(packet, UPLOAD_RESULT, result(null));
+    }
+
+    private ProtocolMessage beginConflictResolve(Packet packet) throws IOException {
+        if (conflictResolvedCommitted == null || resolvedConflicts == null) {
+            return reply(packet, CONFLICT_RESOLVE_RESPONSE,
+                modifyResult(RESULT_NOT_IMPLEMENTED, "Máy chủ không hỗ trợ giải quyết xung đột."));
+        }
+        if (transfer != null) {
+            return reply(packet, CONFLICT_RESOLVE_RESPONSE, result("Phiên đang truyền tệp."));
+        }
+        var request = readConflictResolveRequest(packet.body());
+        if (!validTarget(request.path())) {
+            return reply(packet, CONFLICT_RESOLVE_RESPONSE, result("Đường dẫn tệp không hợp lệ."));
+        }
+        if (request.choice() == RESOLVE_KEEP_LOCAL && request.size() > storage.maxFileBytes()) {
+            return reply(packet, CONFLICT_RESOLVE_RESPONSE,
+                result("Dung lượng tệp vượt giới hạn. Giới hạn: " + storage.maxFileBytes() + " byte."));
+        }
+        String localHex = HexFormat.of().formatHex(request.expectedLocalHash());
+        String serverHex = HexFormat.of().formatHex(request.expectedServerHash());
+        var previous = resolvedConflicts.find(request.conflictId());
+        if (previous.isPresent()) {
+            var entry = previous.get();
+            if (entry.matches(request.path(), request.choice(), localHex, serverHex)) {
+                return reply(packet, CONFLICT_RESOLVE_RESPONSE, conflictResolveResult(entry.finalHash()));
+            }
+            return reply(packet, CONFLICT_RESOLVE_RESPONSE,
+                modifyResult(RESULT_CONFLICT, "Xung đột này đã được xử lý với thông tin khác."));
+        }
+        if (request.choice() == RESOLVE_KEEP_SERVER) {
+            if (!packet.transferId().equals(NONE)) {
+                throw new ProtocolException("Expected empty transfer ID for KEEP_SERVER");
+            }
+            var current = storage.version(request.path());
+            if (current == null || !MessageDigest.isEqual(current.hash(), request.expectedServerHash())) {
+                return reply(packet, CONFLICT_RESOLVE_RESPONSE,
+                    modifyResult(RESULT_CONFLICT, "Phiên bản máy chủ đã thay đổi hoặc không còn tồn tại."));
+            }
+            String finalHash = HexFormat.of().formatHex(current.hash());
+            resolvedConflicts.record(new ResolvedConflictStore.Entry(
+                request.conflictId(), request.path(), request.choice(), localHex, serverHex, finalHash));
+            conflictResolvedCommitted.accept(modification(request.path(), finalHash, current.hash()));
+            LOG.log(System.Logger.Level.INFO, "Conflict resolved (KEEP_SERVER): {0}", request.path());
+            return reply(packet, CONFLICT_RESOLVE_RESPONSE, conflictResolveResult(finalHash));
+        }
+        if (packet.transferId().equals(NONE)) {
+            throw new ProtocolException("Expected non-zero transfer ID for KEEP_LOCAL");
+        }
+        if (!storage.matchesBase(request.path(), request.expectedServerHash())) {
+            return reply(packet, CONFLICT_RESOLVE_RESPONSE,
+                modifyResult(RESULT_CONFLICT, "Phiên bản máy chủ đã thay đổi hoặc không còn tồn tại."));
+        }
+        if (MessageDigest.isEqual(request.expectedLocalHash(), request.expectedServerHash())) {
+            resolvedConflicts.record(new ResolvedConflictStore.Entry(
+                request.conflictId(), request.path(), request.choice(), localHex, serverHex, serverHex));
+            conflictResolvedCommitted.accept(modification(request.path(), serverHex, request.expectedServerHash()));
+            LOG.log(System.Logger.Level.INFO, "Conflict resolved (already equal): {0}", request.path());
+            return reply(packet, CONFLICT_RESOLVE_RESPONSE, conflictResolveResult(serverHex));
+        }
+        begin(packet, request.size());
+        target = request.path();
+        expectedBase = request.expectedServerHash().clone();
+        resolvingConflict = request;
+        return openUpload(packet);
+    }
+
+    private ProtocolMessage endConflictResolve(Packet packet, byte[] hash) throws IOException {
+        if (hash.length == 0) {
+            close();
+            return reply(packet, CONFLICT_RESOLVE_RESPONSE, result(null));
+        }
+        ConflictResolveRequest request = resolvingConflict;
+        String path = target;
+        byte[] previousServer = expectedBase;
+        if (remaining != 0 || !MessageDigest.isEqual(hash, digest.digest())
+                || !MessageDigest.isEqual(hash, request.expectedLocalHash())) {
+            close();
+            return reply(packet, CONFLICT_RESOLVE_RESPONSE,
+                modifyResult(RESULT_CONFLICT, "Nội dung tệp cục bộ đã thay đổi trong khi giải quyết xung đột."));
+        }
+        upload.close();
+        upload = null;
+        if (storage.replace(temporary, path, previousServer) == null) {
+            close();
+            return reply(packet, CONFLICT_RESOLVE_RESPONSE,
+                modifyResult(RESULT_CONFLICT, "Phiên bản máy chủ đã thay đổi hoặc không còn tồn tại."));
+        }
+        temporary = null;
+        String finalHash = HexFormat.of().formatHex(hash);
+        String localHex = HexFormat.of().formatHex(request.expectedLocalHash());
+        String serverHex = HexFormat.of().formatHex(previousServer);
+        resolvedConflicts.record(new ResolvedConflictStore.Entry(
+            request.conflictId(), path, request.choice(), localHex, serverHex, finalHash));
+        conflictResolvedCommitted.accept(modification(path, finalHash, previousServer));
+        LOG.log(System.Logger.Level.INFO, "Conflict resolved (KEEP_LOCAL): {0}", path);
+        close();
+        return reply(packet, CONFLICT_RESOLVE_RESPONSE, conflictResolveResult(finalHash));
     }
 
     private ProtocolMessage endDownload(Packet packet) throws IOException {
@@ -443,6 +563,7 @@ public final class FileTransferService implements AutoCloseable {
             }
             temporary = null;
             expectedBase = null;
+            resolvingConflict = null;
             upload = null;
             download = null;
             downloadLogPath = null;

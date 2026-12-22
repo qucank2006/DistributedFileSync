@@ -11,7 +11,25 @@
         <Button fx:id="compare" onAction="#compare" text="So sánh" styleClass="primary" disable="true"/>
     </HBox>
     <Label fx:id="compareAvailability" wrapText="true" styleClass="muted-text"/>
-    <Label fx:id="emptyState" text="Chưa ghi nhận xung đột." styleClass="muted-text"/>
+    <Label fx:id="resolutionStatus" wrapText="true" visible="false" managed="false"/>
+    <VBox fx:id="lastResolutionCard" spacing="8" styleClass="card" visible="false" managed="false">
+        <HBox spacing="10" alignment="CENTER_LEFT">
+            <Label text="Kết quả xử lý gần nhất" styleClass="section-title"/>
+            <Label fx:id="resolvedStatus" text="Đã xử lý" styleClass="badge,success"/>
+        </HBox>
+        <HBox spacing="8" alignment="CENTER_LEFT">
+            <fx:define><TextField fx:id="resolvedPath" editable="false" minWidth="0" styleClass="readout" HBox.hgrow="ALWAYS"/></fx:define>
+            <Label text="Đường dẫn" labelFor="$resolvedPath"/>
+            <fx:reference source="resolvedPath"/>
+        </HBox>
+        <HBox spacing="8" alignment="CENTER_LEFT">
+            <fx:define><TextField fx:id="resolvedHash" editable="false" minWidth="0" styleClass="readout" HBox.hgrow="ALWAYS"/></fx:define>
+            <Label text="SHA-256 cuối" labelFor="$resolvedHash"/>
+            <fx:reference source="resolvedHash"/>
+        </HBox>
+        <Label fx:id="resolvedExplanation" wrapText="true" styleClass="success-text"/>
+    </VBox>
+    <Label fx:id="emptyState" text="Không có xung đột chưa xử lý." styleClass="muted-text"/>
     <ScrollPane fx:id="details" fitToWidth="true" hbarPolicy="NEVER" VBox.vgrow="ALWAYS" styleClass="details-scroll">
     <VBox spacing="16">
     <VBox spacing="8">
@@ -29,12 +47,21 @@
             <Label fx:id="detectedAt"/>
         </HBox>
     </VBox>
+    <HBox spacing="10" alignment="CENTER_LEFT">
+        <Button fx:id="keepLocal" onAction="#keepLocal" text="Giữ bản cục bộ" styleClass="primary" disable="true"/>
+        <Button fx:id="keepServer" onAction="#keepServer" text="Giữ bản máy chủ" disable="true"/>
+        <Label text="Máy chủ sẽ xác thực và đồng bộ phiên bản đã chọn tới tất cả thiết bị đang kết nối."
+               wrapText="true" styleClass="muted-text" HBox.hgrow="ALWAYS"/>
+    </HBox>
     <HBox spacing="12">
         <VBox spacing="10" styleClass="card" HBox.hgrow="ALWAYS" prefWidth="0" minWidth="0" maxWidth="Infinity">
             <Label text="Bản cục bộ" styleClass="section-title"/>
             <Label text="SHA-256 cục bộ" styleClass="muted-text"/>
             <TextArea fx:id="localHash" accessibleText="SHA-256 cục bộ" editable="false" minWidth="0" prefRowCount="2" wrapText="true"
                        promptText="Chưa xác định" styleClass="readout"/>
+            <Label text="Nội dung cục bộ" styleClass="muted-text"/>
+            <TextArea fx:id="localContent" accessibleText="Nội dung cục bộ" editable="false" minWidth="0" prefRowCount="8" wrapText="false"
+                       promptText="Chưa có dữ liệu xem trước" styleClass="readout"/>
         </VBox>
         <VBox spacing="10" styleClass="card" HBox.hgrow="ALWAYS" prefWidth="0" minWidth="0" maxWidth="Infinity">
             <Label text="Bản máy chủ" styleClass="section-title"/>
@@ -44,8 +71,12 @@
             <Label text="SHA-256 máy chủ đã báo" styleClass="muted-text"/>
             <TextArea fx:id="serverHash" accessibleText="SHA-256 máy chủ đã báo" editable="false" minWidth="0" prefRowCount="2" wrapText="true"
                        promptText="Chưa xác định" styleClass="readout"/>
+            <Label text="Nội dung máy chủ" styleClass="muted-text"/>
+            <TextArea fx:id="serverContent" accessibleText="Nội dung máy chủ" editable="false" minWidth="0" prefRowCount="8" wrapText="false"
+                       promptText="Chưa có dữ liệu xem trước" styleClass="readout"/>
         </VBox>
     </HBox>
+    <Label fx:id="previewStatus" wrapText="true" styleClass="muted-text" visible="false" managed="false"/>
     <Label fx:id="explanation" wrapText="true"/>
     </VBox>
     </ScrollPane>

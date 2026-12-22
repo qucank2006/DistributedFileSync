@@ -40,6 +40,7 @@ public final class TcpClient implements AutoCloseable {
     private volatile boolean reconciliationSupported;
     private volatile boolean versionHistorySupported;
     private volatile boolean restoreSupported;
+    private volatile boolean conflictResolutionSupported;
     private volatile CompletableFuture<Void> pong;
     private volatile IOException failure;
     private volatile DataOutputStream output;
@@ -71,7 +72,10 @@ public final class TcpClient implements AutoCloseable {
         String restore = FileTransferCodec.RESTORE_CAPABILITY;
         boolean offerRestore = offerHistory && offerReconciliation
             && name.length() + suffix.length() + history.length() + restore.length() <= 128;
-        String hello = name + (offerRestore ? restore : "") + (offerHistory ? history : "") + suffix;
+        String resolve = FileTransferCodec.CONFLICT_RESOLVE_CAPABILITY;
+        boolean offerResolve = offerRestore
+            && name.length() + suffix.length() + history.length() + restore.length() + resolve.length() <= 128;
+        String hello = name + (offerResolve ? resolve : "") + (offerRestore ? restore : "") + (offerHistory ? history : "") + suffix;
         send(new ProtocolMessage(MessageType.HELLO, hello));
         String id = await(welcome, CONNECT_MILLIS);
         boolean advertised = id.endsWith(modifyCapability);
@@ -94,6 +98,10 @@ public final class TcpClient implements AutoCloseable {
         if (restoreAdvertised) {
             id = id.substring(0, id.length() - restore.length());
         }
+        boolean resolveAdvertised = restoreAdvertised && id.endsWith(resolve);
+        if (resolveAdvertised) {
+            id = id.substring(0, id.length() - resolve.length());
+        }
         try {
             UUID session = UUID.fromString(id);
             if (!session.toString().equalsIgnoreCase(id)) {
@@ -104,6 +112,7 @@ public final class TcpClient implements AutoCloseable {
             reconciliationSupported = offerReconciliation && reconciliation;
             versionHistorySupported = offerHistory && historyAdvertised;
             restoreSupported = offerRestore && restoreAdvertised;
+            conflictResolutionSupported = offerResolve && resolveAdvertised;
             debugSessionId = session.toString();
             return session;
         } catch (IllegalArgumentException exception) {
@@ -129,6 +138,10 @@ public final class TcpClient implements AutoCloseable {
 
     public boolean supportsRestore() {
         return restoreSupported;
+    }
+
+    public boolean supportsConflictResolution() {
+        return conflictResolutionSupported;
     }
 
     public InetSocketAddress serverEndpoint() {

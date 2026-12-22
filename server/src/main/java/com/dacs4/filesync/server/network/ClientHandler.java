@@ -5,6 +5,7 @@ import com.dacs4.filesync.server.session.ClientSessionManager;
 import com.dacs4.filesync.server.service.FileStorageService;
 import com.dacs4.filesync.server.service.FileNotificationService;
 import com.dacs4.filesync.server.service.FileTransferService;
+import com.dacs4.filesync.server.service.ResolvedConflictStore;
 import com.dacs4.filesync.shared.dto.ClientInfo;
 import com.dacs4.filesync.shared.exception.ProtocolException;
 import com.dacs4.filesync.shared.protocol.MessageCodec;
@@ -25,6 +26,7 @@ import static com.dacs4.filesync.shared.protocol.FileTransferCodec.MODIFY_REPLAC
 import static com.dacs4.filesync.shared.protocol.FileTransferCodec.RECONCILIATION_CAPABILITY;
 import static com.dacs4.filesync.shared.protocol.FileTransferCodec.VERSION_HISTORY_CAPABILITY;
 import static com.dacs4.filesync.shared.protocol.FileTransferCodec.RESTORE_CAPABILITY;
+import static com.dacs4.filesync.shared.protocol.FileTransferCodec.CONFLICT_RESOLVE_CAPABILITY;
 
 public final class ClientHandler implements Runnable, AutoCloseable {
     private static final System.Logger LOG = System.getLogger(ClientHandler.class.getName());
@@ -33,6 +35,7 @@ public final class ClientHandler implements Runnable, AutoCloseable {
     private final ClientSessionManager sessions;
     private final FileStorageService storage;
     private final FileNotificationService notifications;
+    private final ResolvedConflictStore resolvedConflicts;
     private final ReentrantLock writer = new ReentrantLock(true);
     private volatile long deadline = System.nanoTime()
         + TimeUnit.MILLISECONDS.toNanos(ServerConfig.HANDSHAKE_TIMEOUT_MILLIS);
@@ -40,11 +43,12 @@ public final class ClientHandler implements Runnable, AutoCloseable {
     private volatile boolean timedOut;
 
     ClientHandler(Socket socket, ClientSessionManager sessions, FileStorageService storage,
-                  FileNotificationService notifications) {
+                  FileNotificationService notifications, ResolvedConflictStore resolvedConflicts) {
         this.socket = socket;
         this.sessions = sessions;
         this.storage = storage;
         this.notifications = notifications;
+        this.resolvedConflicts = resolvedConflicts;
     }
 
     @Override
@@ -91,13 +95,18 @@ public final class ClientHandler implements Runnable, AutoCloseable {
                 if (restore) {
                     name = name.substring(0, name.length() - RESTORE_CAPABILITY.length());
                 }
+                boolean conflictResolve = restore && name.endsWith(CONFLICT_RESOLVE_CAPABILITY);
+                if (conflictResolve) {
+                    name = name.substring(0, name.length() - CONFLICT_RESOLVE_CAPABILITY.length());
+                }
                 if (name.isBlank()) {
                     throw new ProtocolException("Expected a client name");
                 }
                 client = sessions.register(name, remote);
                 var sessionId = client.sessionId();
                 send(output, new ProtocolMessage(MessageType.WELCOME,
-                    sessionId + (restore ? RESTORE_CAPABILITY : "") + (versionHistory ? VERSION_HISTORY_CAPABILITY : "")
+                    sessionId + (conflictResolve ? CONFLICT_RESOLVE_CAPABILITY : "")
+                        + (restore ? RESTORE_CAPABILITY : "") + (versionHistory ? VERSION_HISTORY_CAPABILITY : "")
                         + (reconciliation ? RECONCILIATION_CAPABILITY : "")
                         + (modifyReplacement ? MODIFY_REPLACEMENT_CAPABILITY : "")
                         + (conditionalModify ? CONDITIONAL_MODIFY_CAPABILITY : "")));
@@ -111,7 +120,9 @@ public final class ClientHandler implements Runnable, AutoCloseable {
                 try (var transfers = new FileTransferService(storage, nested, conditionalModify, sessionId,
                         (path, hash) -> notifications.publishCreated(sessionId, path, hash),
                         modifyReplacement ? notifications::publishModified : null, reconciliation, versionHistory,
-                        restore ? notifications::publishRestored : null)) {
+                        restore ? notifications::publishRestored : null,
+                        conflictResolve ? resolvedConflicts : null,
+                        conflictResolve ? notifications::publishConflictResolved : null)) {
                     for (ProtocolMessage message; (message = MessageCodec.read(input)) != null;) {
                         if (message.type() == MessageType.DISCONNECT) {
                             break;

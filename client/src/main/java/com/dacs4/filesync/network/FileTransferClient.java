@@ -107,6 +107,89 @@ public final class FileTransferClient {
         checkOnlyResult(reply);
     }
 
+    /** Server-authoritative KEEP_SERVER resolution. Call off the JavaFX thread under the file-operation lock. */
+    public String resolveConflictKeepServer(UUID conflictId, String path, String expectedLocalHash,
+                                            String expectedServerHash) throws IOException {
+        requireConflictResolution();
+        byte[] payload = conflictResolveRequest(conflictId, path, RESOLVE_KEEP_SERVER, 0,
+            expectedLocalHash, expectedServerHash);
+        Packet reply = request(CONFLICT_RESOLVE_REQUEST, NONE, payload);
+        requireType(reply, CONFLICT_RESOLVE_RESPONSE);
+        var input = reply.body();
+        checkResult(input);
+        return readConflictResolveResult(input);
+    }
+
+    /** Server-authoritative KEEP_LOCAL resolution using chunked transfer. Call off the JavaFX thread under the file-operation lock. */
+    public String resolveConflictKeepLocal(UUID conflictId, String path, Path source,
+                                           String expectedLocalHash, String expectedServerHash,
+                                           BooleanSupplier cancelled, Progress progress) throws IOException {
+        requireConflictResolution();
+        if (!validRelativePath(path)) {
+            throw new Failure("Tên tệp không hợp lệ trên máy chủ.");
+        }
+        Path inputPath = source.toAbsolutePath().normalize();
+        long total = SafeRoot.regularAttributes(inputPath).size();
+        UUID transfer = UUID.randomUUID();
+        boolean opened = false;
+        try (InputStream input = Files.newInputStream(inputPath, LinkOption.NOFOLLOW_LINKS)) {
+            checkCancelled(cancelled);
+            byte[] init = conflictResolveRequest(conflictId, path, RESOLVE_KEEP_LOCAL, total,
+                expectedLocalHash, expectedServerHash);
+            Packet reply = request(CONFLICT_RESOLVE_REQUEST, transfer, init);
+            if (reply.type() == CONFLICT_RESOLVE_RESPONSE) {
+                var body = reply.body();
+                checkResult(body);
+                return readConflictResolveResult(body);
+            }
+            checkReady(reply);
+            opened = true;
+            MessageDigest digest = sha256();
+            progress.update(0, total);
+            long sent = 0;
+            while (sent < total) {
+                checkCancelled(cancelled);
+                int expected = (int) Math.min(CHUNK_BYTES, total - sent);
+                byte[] bytes = input.readNBytes(expected);
+                if (bytes.length != expected) {
+                    throw new Failure(RESULT_CONFLICT, "Tệp cục bộ đã thay đổi kích thước trong khi xử lý xung đột.");
+                }
+                digest.update(bytes);
+                checkReady(request(FILE_CHUNK, transfer, bytes));
+                sent += bytes.length;
+                progress.update(sent, total);
+            }
+            if (input.read() != -1) {
+                throw new Failure(RESULT_CONFLICT, "Tệp cục bộ đã thay đổi kích thước trong khi xử lý xung đột.");
+            }
+            checkCancelled(cancelled);
+            byte[] hash = digest.digest();
+            String hexHash = HexFormat.of().formatHex(hash);
+            if (!expectedLocalHash.equalsIgnoreCase(hexHash)) {
+                throw new Failure(RESULT_CONFLICT, "Tệp cục bộ đã thay đổi sau khi xác nhận xử lý xung đột.");
+            }
+            Packet result = request(UPLOAD_END, transfer, hash);
+            requireType(result, CONFLICT_RESOLVE_RESPONSE);
+            opened = false;
+            var body = result.body();
+            checkResult(body);
+            return readConflictResolveResult(body);
+        } finally {
+            if (opened) {
+                abort(UPLOAD_END, transfer, EMPTY);
+            }
+        }
+    }
+
+    private void requireConflictResolution() throws IOException {
+        if (!connection.isOpen() || connection.debugSessionId() == null) {
+            throw new IOException("Phiên kết nối không còn hoạt động.");
+        }
+        if (!connection.supportsConflictResolution()) {
+            throw new Failure(RESULT_NOT_IMPLEMENTED, "Máy chủ không hỗ trợ giải quyết xung đột.");
+        }
+    }
+
     public record ServerVersion(FileMetadata metadata, String sha256) {}
 
     public Optional<ServerVersion> serverVersion(String path) throws IOException {
@@ -169,6 +252,10 @@ public final class FileTransferClient {
         upload(source, source.getFileName().toString(), cancelled, progress);
     }
 
+    public String uploadWithDigest(Path source, BooleanSupplier cancelled, Progress progress) throws IOException {
+        return uploadReturningDigest(source, source.getFileName().toString(), Optional.empty(), null, cancelled, progress);
+    }
+
     public void upload(Path source, String relative, BooleanSupplier cancelled, Progress progress) throws IOException {
         upload(source, relative, Optional.empty(), cancelled, progress);
     }
@@ -180,6 +267,11 @@ public final class FileTransferClient {
 
     private void upload(Path source, String relative, Optional<String> expectedHash, String baseHash,
                         BooleanSupplier cancelled, Progress progress) throws IOException {
+        uploadReturningDigest(source, relative, expectedHash, baseHash, cancelled, progress);
+    }
+
+    private String uploadReturningDigest(Path source, String relative, Optional<String> expectedHash, String baseHash,
+                                         BooleanSupplier cancelled, Progress progress) throws IOException {
         if (!validRelativePath(relative)) {
             throw new Failure("Tên tệp không hợp lệ trên máy chủ.");
         }
@@ -216,13 +308,15 @@ public final class FileTransferClient {
             }
             checkCancelled(cancelled);
             byte[] hash = digest.digest();
-            if (expectedHash.isPresent() && !expectedHash.get().equals(HexFormat.of().formatHex(hash))) {
+            String hexHash = HexFormat.of().formatHex(hash);
+            if (expectedHash.isPresent() && !expectedHash.get().equals(hexHash)) {
                 throw new Failure("Tệp nguồn đã thay đổi trong khi tải lên.");
             }
             Packet result = request(UPLOAD_END, transfer, hash);
             requireType(result, UPLOAD_RESULT);
             opened = false;
             checkOnlyResult(result);
+            return hexHash;
         } finally {
             if (opened) {
                 abort(UPLOAD_END, transfer, EMPTY);
@@ -432,7 +526,8 @@ public final class FileTransferClient {
         if (packet.type() == expected) {
             return;
         }
-        if (packet.type() == UPLOAD_RESULT || packet.type() == DOWNLOAD_RESULT) {
+        if (packet.type() == UPLOAD_RESULT || packet.type() == DOWNLOAD_RESULT
+                || packet.type() == CONFLICT_RESOLVE_RESPONSE) {
             checkOnlyResult(packet);
         }
         throw new ProtocolException("Unexpected transfer response type");

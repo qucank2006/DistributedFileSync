@@ -81,6 +81,10 @@ public final class FileNotificationService {
         publishModification(change, true);
     }
 
+    public void publishConflictResolved(FileChangeNotification change) {
+        publishModification(change, true);
+    }
+
     private void publishModification(FileChangeNotification change, boolean restore) {
         try {
             boolean sameContent = change.previousSha256().isPresent() && change.previousSha256().equals(change.sha256());

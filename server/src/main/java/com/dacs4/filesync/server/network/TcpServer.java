@@ -4,6 +4,7 @@ import com.dacs4.filesync.server.config.ServerConfig;
 import com.dacs4.filesync.server.service.HeartbeatMonitor;
 import com.dacs4.filesync.server.service.FileStorageService;
 import com.dacs4.filesync.server.service.FileNotificationService;
+import com.dacs4.filesync.server.service.ResolvedConflictStore;
 import com.dacs4.filesync.server.session.ClientSessionManager;
 
 import java.io.IOException;
@@ -22,6 +23,7 @@ public final class TcpServer implements AutoCloseable {
     private final ServerSocket listener;
     private final FileStorageService storage;
     private final FileNotificationService notifications;
+    private final ResolvedConflictStore resolvedConflicts = new ResolvedConflictStore();
     private final ExecutorService workers = Executors.newThreadPerTaskExecutor(
         Thread.ofVirtual().uncaughtExceptionHandler((thread, error) ->
             LOG.log(System.Logger.Level.ERROR, "Client handler failed unexpectedly", error)).factory());
@@ -59,7 +61,7 @@ public final class TcpServer implements AutoCloseable {
             socket.close();
             return;
         }
-        ClientHandler handler = new ClientHandler(socket, sessions, storage, notifications);
+        ClientHandler handler = new ClientHandler(socket, sessions, storage, notifications, resolvedConflicts);
         connections.add(handler);
         workers.execute(() -> {
             try {

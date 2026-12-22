@@ -164,6 +164,12 @@ public final class SyncTransferManager implements AutoCloseable {
 
     /** Runs a UI upload publication under the same path gate used by watcher events. */
     public synchronized void publishUiUpload(Path relativePath, String sha256, IoPublication publication) throws IOException {
+        publishUiUpload(session == null ? null : session.client(), relativePath, sha256, publication);
+    }
+
+    /** Runs a UI upload publication and records the baseline only if the uploading session is still active. */
+    public synchronized void publishUiUpload(TcpClient expectedClient, Path relativePath, String sha256,
+                                             IoPublication publication) throws IOException {
         String path = FileTransferCodec.relativePath(relativePath);
         uiPublishedPaths.add(path);
         Job queued = session == null ? null : new Job(session, path, false, false);
@@ -173,9 +179,16 @@ public final class SyncTransferManager implements AutoCloseable {
         }
         try {
             publication.run();
-            String confirmedHash = SyncFileRegistry.read(root.resolve(relativePath).normalize(), () -> false).sha256();
-            registry.recordConfirmedBaseline(path, confirmedHash, registry.baselineGeneration());
-            localIntents.remove(path);
+            var fingerprint = SyncFileRegistry.read(root.resolve(relativePath).normalize(), () -> false);
+            if (sha256 != null && !sha256.isEmpty() && !sha256.equals(fingerprint.sha256())) {
+                throw new IOException("Bản sao trong thư mục đồng bộ không khớp mã SHA-256 đã tải lên.");
+            }
+            if (expectedClient != null && session != null && session.client() == expectedClient
+                    && expectedClient.isOpen()) {
+                registry.recordConfirmedBaseline(path, fingerprint.sha256(), session.baselineGeneration());
+                registry.remember(path, fingerprint, SyncFileRegistry.Origin.LOCAL);
+                localIntents.remove(path);
+            }
         } finally {
             uiPublishedPaths.remove(path);
         }
@@ -183,6 +196,65 @@ public final class SyncTransferManager implements AutoCloseable {
 
     @FunctionalInterface
     public interface IoPublication { void run() throws IOException; }
+
+    /**
+     * Applies the server-authoritative result of an explicit conflict resolution to the initiating client.
+     * Caller must hold the session's file-operation lock.
+     */
+    public void applyResolvedConflict(TcpClient expectedClient, UUID conflictId, String path,
+                                      SyncFileRegistry.Fingerprint expectedLocal, String finalSha256,
+                                      FileTransferClient transfer, BooleanSupplier cancelled,
+                                      String resolutionExplanation) throws IOException {
+        if (!FileTransferCodec.validRelativePath(path)) {
+            throw new ProtocolException("Invalid conflict resolution path");
+        }
+        var location = new SafeRoot(root);
+        var server = transfer.serverVersion(path)
+            .orElseThrow(() -> new FileTransferClient.Failure(FileTransferCodec.RESULT_CONFLICT,
+                "Không tìm thấy phiên bản đã chốt trên máy chủ."));
+        if (!server.sha256().equalsIgnoreCase(finalSha256)) {
+            throw new FileTransferClient.Failure(FileTransferCodec.RESULT_CONFLICT,
+                "Phiên bản máy chủ đã thay đổi sau khi xử lý xung đột.");
+        }
+        synchronized (this) {
+            uiPublishedPaths.add(path);
+            if (session != null && session.client() == expectedClient) {
+                Job localJob = new Job(session, path, false, false);
+                Job remoteJob = new Job(session, path, true, true);
+                pending.remove(localJob);
+                followUpModifications.remove(localJob);
+                remoteChanges.remove(remoteJob);
+            }
+        }
+        try {
+            SyncFileRegistry.Fingerprint applied;
+            if (expectedLocal.sha256().equalsIgnoreCase(finalSha256)) {
+                var current = SyncFileRegistry.read(location.resolve(path, false), cancelled);
+                if (!expectedLocal.equals(current)) {
+                    throw new FileTransferClient.Failure(FileTransferCodec.RESULT_CONFLICT,
+                        "Tệp cục bộ đã thay đổi trong khi xử lý xung đột. Tệp hiện tại được giữ nguyên.");
+                }
+                applied = current;
+            } else {
+                Path saved = transfer.downloadModified(server.metadata(), location, finalSha256,
+                    expectedLocal, true, cancelled, NO_PROGRESS, publicationGuard(cancelled, null));
+                applied = SyncFileRegistry.read(saved, cancelled);
+            }
+            synchronized (this) {
+                if (expectedClient != null && session != null && session.client() == expectedClient
+                        && expectedClient.isOpen()) {
+                    registry.confirmReconciled(path, finalSha256, session.baselineGeneration());
+                    registry.remember(path, applied, SyncFileRegistry.Origin.REMOTE);
+                    localIntents.remove(path);
+                }
+            }
+            conflicts.markResolved(conflictId, finalSha256, resolutionExplanation);
+        } finally {
+            synchronized (this) {
+                uiPublishedPaths.remove(path);
+            }
+        }
+    }
 
     public synchronized void requestReconciliation(TcpClient client) {
         Session current = session;
@@ -511,7 +583,11 @@ public final class SyncTransferManager implements AutoCloseable {
             return;
         }
         if (previous.equals(next)) {
-            // A restore can create a history entry without changing synchronized bytes.
+            // A KEEP_SERVER resolution sends previous == next so peers with stale baselines can reconcile.
+            var acknowledged = registry.acknowledgedBaseline(job.path(), job.session().baselineGeneration());
+            if (acknowledged.filter(next::equals).isEmpty()) {
+                requestReconciliation(job.session().client());
+            }
             return;
         }
 

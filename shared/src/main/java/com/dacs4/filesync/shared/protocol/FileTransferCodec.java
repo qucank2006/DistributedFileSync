@@ -31,6 +31,9 @@ public final class FileTransferCodec {
     public static final String RECONCILIATION_CAPABILITY = ";reconcile=1";
     public static final String VERSION_HISTORY_CAPABILITY = ";version-list=1";
     public static final String RESTORE_CAPABILITY = ";restore=1";
+    public static final String CONFLICT_RESOLVE_CAPABILITY = ";resolve=1";
+    public static final int RESOLVE_KEEP_LOCAL = 1;
+    public static final int RESOLVE_KEEP_SERVER = 2;
     public static final int RESULT_OK = 0;
     public static final int RESULT_ERROR = 1;
     public static final int RESULT_CONFLICT = 2;
@@ -84,7 +87,9 @@ public final class FileTransferCodec {
             || message.type() == MessageType.VERSION_LIST_REQUEST
             || message.type() == MessageType.VERSION_LIST_RESPONSE
             || message.type() == MessageType.RESTORE_REQUEST || message.type() == MessageType.RESTORE_RESPONSE;
-        if (request.equals(NONE) || (transfer.equals(NONE) && !list) || (list && !transfer.equals(NONE))) {
+        boolean optionalTransfer = message.type() == MessageType.CONFLICT_RESOLVE_REQUEST
+            || message.type() == MessageType.CONFLICT_RESOLVE_RESPONSE;
+        if (request.equals(NONE) || (!optionalTransfer && ((transfer.equals(NONE) && !list) || (list && !transfer.equals(NONE))))) {
             throw new ProtocolException("Invalid request or transfer ID");
         }
         byte[] data = new byte[bytes.remaining()];
@@ -194,6 +199,64 @@ public final class FileTransferCodec {
             throw new ProtocolException("Invalid restore request");
         }
         return new RestoreRequest(path, id, expected);
+    }
+
+    public record ConflictResolveRequest(UUID conflictId, String path, int choice, long size,
+                                         byte[] expectedLocalHash, byte[] expectedServerHash) {}
+
+    public static byte[] conflictResolveRequest(UUID conflictId, String path, int choice, long size,
+                                                String expectedLocalHash, String expectedServerHash) throws IOException {
+        if (conflictId == null || conflictId.equals(NONE) || !validRelativePath(path)
+                || (choice != RESOLVE_KEEP_LOCAL && choice != RESOLVE_KEEP_SERVER)
+                || !validBaseHash(expectedLocalHash) || !validBaseHash(expectedServerHash)
+                || (choice == RESOLVE_KEEP_LOCAL && size < 0)
+                || (choice == RESOLVE_KEEP_SERVER && size != 0)) {
+            throw new ProtocolException("Invalid conflict resolution request");
+        }
+        return body(output -> {
+            writeUuid(output, conflictId);
+            writeText(output, path);
+            output.writeByte(choice);
+            output.writeLong(size);
+            output.write(HexFormat.of().parseHex(expectedLocalHash));
+            output.write(HexFormat.of().parseHex(expectedServerHash));
+        });
+    }
+
+    public static ConflictResolveRequest readConflictResolveRequest(DataInputStream input) throws IOException {
+        UUID conflictId = readUuid(input);
+        String path = readText(input);
+        int choice = input.readUnsignedByte();
+        long size = input.readLong();
+        byte[] expectedLocal = new byte[HASH_BYTES];
+        input.readFully(expectedLocal);
+        byte[] expectedServer = new byte[HASH_BYTES];
+        input.readFully(expectedServer);
+        requireEnd(input);
+        if (conflictId.equals(NONE) || !validRelativePath(path)
+                || (choice != RESOLVE_KEEP_LOCAL && choice != RESOLVE_KEEP_SERVER)
+                || (choice == RESOLVE_KEEP_LOCAL && size < 0)
+                || (choice == RESOLVE_KEEP_SERVER && size != 0)) {
+            throw new ProtocolException("Invalid conflict resolution request");
+        }
+        return new ConflictResolveRequest(conflictId, path, choice, size, expectedLocal, expectedServer);
+    }
+
+    public static byte[] conflictResolveResult(String finalSha256) throws IOException {
+        if (!validBaseHash(finalSha256)) {
+            throw new ProtocolException("Invalid conflict resolution digest");
+        }
+        return body(output -> {
+            output.writeByte(RESULT_OK);
+            output.write(HexFormat.of().parseHex(finalSha256));
+        });
+    }
+
+    public static String readConflictResolveResult(DataInputStream input) throws IOException {
+        byte[] hash = new byte[HASH_BYTES];
+        input.readFully(hash);
+        requireEnd(input);
+        return HexFormat.of().formatHex(hash);
     }
 
     public static void writeText(DataOutputStream output, String text) throws IOException {
